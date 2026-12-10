@@ -19,7 +19,6 @@ import Protolude.Conv (toS)
 import Data.Aeson qualified as JSON
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.HashMap.Strict qualified as HM
 import Network.HTTP.Types.Header qualified as HTTP
 import Network.HTTP.Types.Status qualified as HTTP
 import Network.HTTP.Types.URI qualified as HTTP
@@ -231,10 +230,7 @@ actionResponse (MaybeDbResult InspectPlan{ipHdrsOnly = headersOnly} body) ApiReq
     cLHeader = if headersOnly then mempty else [contentLengthHeader rsBody]
   in
     Right $ PgrstResponse HTTP.status200 (MediaType.toContentType MTOpenAPI : cLHeader ++ maybeToList (profileHeader iSchema vNegotiatedByProfile)) rsBody
-actionResponse (NoDbResult (RelInfoPlan qi@QualifiedIdentifier{..})) _ _ _ _ SchemaCache{dbTables} =
-  case HM.lookup qi dbTables of
-    Just tbl -> respondInfo $ allowH tbl
-    Nothing -> Left $ Error.SchemaCacheErr $ Error.TableNotFound qiSchema qiName
+actionResponse (NoDbResult (RelInfoPlan tbl)) _ _ _ _ _ = respondInfo $ allowH tbl
   where
     allowH table =
       let hasPK = not . null $ tablePKCols table

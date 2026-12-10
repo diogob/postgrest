@@ -167,7 +167,7 @@ data DbActionPlan
 
 -- Plans that don't use the database
 data InfoPlan
-  = RelInfoPlan QualifiedIdentifier -- info about relation
+  = RelInfoPlan Table -- info about relation
   | RoutineInfoPlan Routine -- info about function
   | SchemaInfoPlan -- info about schema cache
 
@@ -213,7 +213,10 @@ readPlanWarning _ = Nothing
 actionPlan :: Action -> AppConfig -> ApiRequest -> SchemaCache -> Either Error ActionPlan
 actionPlan act conf apiReq sCache = case act of
   ActDb dbAct -> Db <$> dbActionPlan dbAct conf apiReq sCache
-  ActRelationInfo ident -> pure . NoDb $ RelInfoPlan ident
+  ActRelationInfo ident ->
+    case HM.lookup ident (dbTables sCache) of
+      Just tbl -> pure . NoDb $ RelInfoPlan tbl
+      Nothing -> Left $ SchemaCacheErr $ TableNotFound (qiSchema ident) (qiName ident)
   ActRoutineInfo ident inv ->
     let crPln = callReadPlan ident conf sCache apiReq inv
     in  NoDb . RoutineInfoPlan . crProc <$> crPln
