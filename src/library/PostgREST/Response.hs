@@ -226,7 +226,7 @@ actionResponse (DbPlanResult media plan) ctxApiRequest requestValues _ _ _ =
   in  Right $ PgrstResponse HTTP.status200 (contentLengthHeader body : contentTypeHeaders media ctxApiRequest requestValues) body
 actionResponse (MaybeDbResult InspectPlan{ipHdrsOnly = headersOnly} body) ApiRequest{..} RequestValues{..} versions conf sCache =
   let
-    rsBody = maybe mempty (\(x, y, z) -> if headersOnly then mempty else OpenAPI.encode versions conf sCache x y z) body
+    rsBody = maybe mempty (\(x, y, z) -> if headersOnly then mempty else OpenAPI.encode versions conf (dbRelationships sCache) x y z) body
     cLHeader = if headersOnly then mempty else [contentLengthHeader rsBody]
   in
     Right $ PgrstResponse HTTP.status200 (MediaType.toContentType MTOpenAPI : cLHeader ++ maybeToList (profileHeader iSchema vNegotiatedByProfile)) rsBody
