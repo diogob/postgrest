@@ -150,7 +150,8 @@ data InspectPlan = InspectPlan
   { ipMedia :: MediaType,
     ipTxmode :: SQL.Mode,
     ipHdrsOnly :: Bool,
-    ipSchema :: Schema
+    ipSchema :: Schema,
+    ipRelationships :: RelationshipsMap
   }
 
 -- A Plan may use the database or not
@@ -231,7 +232,7 @@ dbActionPlan dbAct conf apiReq sCache = case dbAct of
   ActRoutine identifier invMethod ->
     toDbActPlan <$> callReadPlan identifier conf sCache apiReq invMethod
   ActSchemaRead tSchema headersOnly ->
-    MayUseDb <$> inspectPlan apiReq headersOnly tSchema
+    MayUseDb <$> inspectPlan apiReq headersOnly tSchema (dbRelationships sCache)
   where
     toDbActPlan pl = case pMedia pl of
       MTVndPlan{} -> DbCrud True pl
@@ -283,8 +284,8 @@ hasDefaultSelect :: ReadPlanTree -> Bool
 hasDefaultSelect (Node ReadPlan{select = [CoercibleSelectField{csField = CoercibleField{cfName}}]} []) = cfName == "*"
 hasDefaultSelect _ = False
 
-inspectPlan :: ApiRequest -> Bool -> Schema -> Either Error InspectPlan
-inspectPlan apiRequest headersOnly schema = do
+inspectPlan :: ApiRequest -> Bool -> Schema -> RelationshipsMap -> Either Error InspectPlan
+inspectPlan apiRequest headersOnly schema relationshipsMap = do
   let
     producedMTs = [MTOpenAPI, MTApplicationJSON, MTAny]
     accepts = iAcceptMediaType apiRequest
@@ -293,7 +294,7 @@ inspectPlan apiRequest headersOnly schema = do
       Right MTOpenAPI
     else
       Left . ApiRequestErr . MediaTypeError $ MediaType.toMime <$> accepts
-  return $ InspectPlan mediaType SQL.Read headersOnly schema
+  return $ InspectPlan mediaType SQL.Read headersOnly schema relationshipsMap
 
 -- |
 --   Search a pg proc by matching name and arguments keys to parameters. Since a function can be overloaded,

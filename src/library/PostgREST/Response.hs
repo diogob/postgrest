@@ -224,9 +224,9 @@ actionResponse (DbCrudResult plan@CallReadPlan{pMedia, crInvMthd = invMethod, cr
 actionResponse (DbPlanResult media plan) ctxApiRequest requestValues _ _ _ =
   let body = LBS.fromStrict plan
   in  Right $ PgrstResponse HTTP.status200 (contentLengthHeader body : contentTypeHeaders media ctxApiRequest requestValues) body
-actionResponse (MaybeDbResult InspectPlan{ipHdrsOnly = headersOnly} body) ApiRequest{..} RequestValues{..} versions conf sCache =
+actionResponse (MaybeDbResult InspectPlan{ipHdrsOnly = headersOnly, ipRelationships} body) ApiRequest{..} RequestValues{..} versions conf _ =
   let
-    rsBody = maybe mempty (\(x, y, z) -> if headersOnly then mempty else OpenAPI.encode versions conf (dbRelationships sCache) x y z) body
+    rsBody = maybe mempty (\(x, y, z) -> if headersOnly then mempty else OpenAPI.encode versions conf ipRelationships x y z) body
     cLHeader = if headersOnly then mempty else [contentLengthHeader rsBody]
   in
     Right $ PgrstResponse HTTP.status200 (MediaType.toContentType MTOpenAPI : cLHeader ++ maybeToList (profileHeader iSchema vNegotiatedByProfile)) rsBody
