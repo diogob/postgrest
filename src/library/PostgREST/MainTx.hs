@@ -3,9 +3,9 @@
 
 -- |
 -- Module      : PostgREST.MainTx
--- Description : PostgREST transaction executor
+-- Description : PostgREST main transaction sesssion
 --
--- This module parametrizes, prepares, executes SQL queries and decodes their results.
+-- This module builds the main transaction session, it parametrizes and prepares SQL queries and defines how to decodes their results.
 module PostgREST.MainTx
   ( MainTx (..)
   , DbResult (..)
