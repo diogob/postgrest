@@ -260,8 +260,10 @@ postgrestResponse appState conf@AppConfig{..} maybeSchemaCache RequestCtx{ctxTim
       plan <- timed ctxTimer Plan $ liftEither $ Plan.actionPlan (iAction apiReq) conf apiReq sCache
       let
         mainQ = Query.mainQuery pgVer plan conf apiReq requestValues authResult configDbPreRequest
-        tx = MainTx.mainTx mainQ conf authResult (iPreferences apiReq) plan
+        txSettings = MainTx.txSettings conf authResult (iPreferences apiReq)
+        tx = MainTx.mainTx mainQ txSettings plan
       pure (plan, mainQ, tx)
+
     execute :: (MonadError Error m, MonadIO m) => MainTx -> m (Either Error DbResult)
     execute tx = timed ctxTimer Transaction $
       case tx of

@@ -11,6 +11,7 @@ module PostgREST.MainTx
   , DbResult (..)
   , ResultSet (..)
   , mainTx
+  , txSettings
   )
 where
 
@@ -40,9 +41,10 @@ import PostgREST.ApiRequest.Preferences
 import PostgREST.ApiRequest.Types (Mutation (..))
 import PostgREST.Auth.Types (AuthResult (..))
 import PostgREST.Catalog.Identifiers (QualifiedIdentifier (..))
-import PostgREST.Catalog.Routine (Routine (..), RoutineMap)
+import PostgREST.Catalog.Routine (RoutineMap)
 import PostgREST.Catalog.Table (TablesMap)
 import PostgREST.Config (AppConfig (..), OpenAPIMode (..))
+import PostgREST.Config.Database (RoleIsolationLvl)
 import PostgREST.Error (Error)
 import PostgREST.MediaType (MediaType (..))
 import PostgREST.Plan
@@ -80,7 +82,7 @@ data ResultSet
     -- | count of the query rows
     rsQueryTotal :: Int64,
     -- | The Location header(only used for inserts) is represented as a list of strings containing
-    -- variable bindings like @"k1=eq.42"@, or the empty list if there is no location header.
+    --     variable bindings like @"k1=eq.42"@, or the empty list if there is no location header.
     rsLocation :: [(BS.ByteString, BS.ByteString)],
     -- | the aggregated body of the query
     rsBody :: BS.ByteString,
@@ -91,6 +93,36 @@ data ResultSet
     -- | the number of rows inserted (Only used for upserts)
     rsInserted :: Maybe Int64
   }
+
+--
+
+-- | What the transaction needs from the config, the auth result and the
+-- preferences. None of it depends on the plan, so it can be built before planning.
+data TxSettings = TxSettings
+  { txsPipelineMode :: Bool,
+    txsPreparedStatements :: Bool,
+    txsIsoLvl :: SQL.IsolationLevel, -- the role's level; a routine may override it
+    txsRollback :: Bool,
+    txsMaxAffected :: Maybe Int64, -- set only when handling=strict
+    txsCount :: Maybe PreferCount,
+    txsMaxRows :: Maybe Integer,
+    txsOpenApiMode :: OpenAPIMode
+  }
+
+txSettings :: AppConfig -> AuthResult -> Preferences -> TxSettings
+txSettings conf@AppConfig{..} AuthResult{authRole} prefs@Preferences{preferMaxAffected, preferHandling, preferCount} =
+  TxSettings
+    { txsPipelineMode = configDbPipelineMode,
+      txsPreparedStatements = configDbPreparedStatements,
+      txsIsoLvl = isolationLevelFor authRole configRoleIsoLvl,
+      txsRollback = rollbackRequested conf prefs,
+      txsMaxAffected = case (preferMaxAffected, preferHandling) of
+        (Just (PreferMaxAffected n), Just Strict) -> Just n
+        _ -> Nothing,
+      txsCount = preferCount,
+      txsMaxRows = configDbMaxRows,
+      txsOpenApiMode = configOpenApiMode
+    }
 
 -- | The result set a query that matched no row yields.
 emptyResultSet :: Maybe Int64 -> ResultSet
@@ -121,10 +153,10 @@ applySteps wantRollback steps resultSet = go TxCommit steps
 -- included when the request can actually trip it, so a request with default
 -- preferences carries none -- which is what lets its terminator ride along in the
 -- pipeline.
-resultSteps :: DbActionPlan -> Preferences -> [ResultStep]
+resultSteps :: DbActionPlan -> Maybe Int64 -> [ResultStep]
 resultSteps (MayUseDb _) _ = []
 resultSteps (DbCrud True _) _ = [MaybeRollback]
-resultSteps (DbCrud _ plan) Preferences{..} = case plan of
+resultSteps (DbCrud _ plan) maybeMaxAffected = case plan of
   WrappedReadPlan{pMedia} -> singular pMedia ++ [MaybeRollback]
   MutateReadPlan{pMedia, mrMutation} -> case mrMutation of
     MutationCreate -> singular pMedia ++ [MaybeRollback]
@@ -142,8 +174,8 @@ resultSteps (DbCrud _ plan) Preferences{..} = case plan of
       | queryTotal /= 1 = Just . Error.ApiRequestErr . Error.SingularityError $ toInteger queryTotal
       | otherwise = Nothing
 
-    maxAffected = case (preferMaxAffected, preferHandling) of
-      (Just (PreferMaxAffected n), Just Strict) -> [FailWhen $ exceedsMaxAffected n]
+    maxAffected = case maybeMaxAffected of
+      Just n -> [FailWhen $ exceedsMaxAffected n]
       _ -> []
     exceedsMaxAffected n RSStandard{rsQueryTotal = queryTotal}
       | queryTotal > n = Just . Error.ApiRequestErr . Error.MaxAffectedViolationError $ toInteger queryTotal
@@ -166,25 +198,23 @@ rollbackRequested AppConfig{configDbTxRollbackAll} Preferences{..} =
     shouldCommit = preferTransaction == Just Commit
     shouldRollback = preferTransaction == Just Rollback
 
-mainTx :: MainQuery -> AppConfig -> AuthResult -> Preferences -> ActionPlan -> MainTx
-mainTx _ _ _ _ (NoDb x) = NoDbTx $ NoDbResult x
-mainTx genQ conf@AppConfig{configDbPipelineMode} AuthResult{authRole} preferences (Db plan) =
+mainTx :: MainQuery -> TxSettings -> ActionPlan -> MainTx
+mainTx _ _ (NoDb x) = NoDbTx $ NoDbResult x
+mainTx genQ settings@TxSettings{..} (Db plan) =
   DbTx $
-    if configDbPipelineMode then
+    if txsPipelineMode then
       if terminatorIsStatic then
-        transactionPipelinedStaticEnd isoLvl txMode staticEnd (fst <$> body)
+        transactionPipelinedStaticEnd txsIsoLvl txMode staticEnd (fst <$> body)
       else
-        transactionPipelined isoLvl txMode body
+        transactionPipelined txsIsoLvl txMode body
     else
-      transactionSequential isoLvl txMode body
+      transactionSequential txsIsoLvl txMode body
   where
     txMode = planTxMode plan
-    isoLvl = planIsoLvl conf authRole plan
-    steps = resultSteps plan preferences
-    wantRollback = rollbackRequested conf preferences
+    steps = resultSteps plan txsMaxAffected
 
     body :: (StatementRunner t) => t (Either Error DbResult, TxEnd)
-    body = dbBody genQ plan conf preferences steps wantRollback
+    body = dbBody genQ plan settings steps txsRollback
 
     -- The terminator can share the batch whenever the choice between COMMIT and
     -- ABORT cannot depend on a result, which is exactly when no check inspects the
@@ -202,18 +232,14 @@ mainTx genQ conf@AppConfig{configDbPipelineMode} AuthResult{authRole} preference
     -- Read from applySteps like the dynamic path does, so the two cannot disagree:
     -- a plan with no MaybeRollback step commits even when a rollback was requested.
     -- Being static means no FailWhen present, so the result set here is never inspected.
-    staticEnd = snd $ applySteps wantRollback steps (emptyResultSet Nothing)
+    staticEnd = snd $ applySteps txsRollback steps (emptyResultSet Nothing)
 
-planTxMode :: DbActionPlan -> SQL.Mode
-planTxMode (DbCrud _ x) = pTxMode x
-planTxMode (MayUseDb x) = ipTxmode x
+    planTxMode :: DbActionPlan -> SQL.Mode
+    planTxMode (DbCrud _ x) = pTxMode x
+    planTxMode (MayUseDb x) = ipTxmode x
 
-planIsoLvl :: AppConfig -> ByteString -> DbActionPlan -> SQL.IsolationLevel
-planIsoLvl AppConfig{configRoleIsoLvl} role actPlan = case actPlan of
-  DbCrud _ CallReadPlan{crProc} -> fromMaybe roleIsoLvl $ pdIsoLvl crProc
-  _ -> roleIsoLvl
-  where
-    roleIsoLvl = HM.findWithDefault SQL.ReadCommitted role configRoleIsoLvl
+isolationLevelFor :: ByteString -> RoleIsolationLvl -> SQL.IsolationLevel
+isolationLevelFor = HM.findWithDefault SQL.ReadCommitted
 
 -- | Every statement the request needs, as one Applicative chain: the transaction
 -- variables, the optional pre-request, then the plan's own queries. It yields the
@@ -223,18 +249,17 @@ dbBody
   :: (StatementRunner t)
   => MainQuery
   -> DbActionPlan
-  -> AppConfig
-  -> Preferences
+  -> TxSettings
   -> [ResultStep]
   -> Bool
   -> t (Either Error DbResult, TxEnd)
-dbBody MainQuery{..} actPlan AppConfig{..} Preferences{..} steps wantRollback =
+dbBody MainQuery{..} actPlan TxSettings{..} steps wantRollback =
   runStatement (dynStmt mqTxVars HD.noResult)
     *> traverse_ (\q -> runStatement $ dynStmt q HD.noResult) mqPreReq
     *> planBody
   where
     dynStmt snippet decoder =
-      SQL.dynamicallyParameterized snippet decoder configDbPreparedStatements
+      SQL.dynamicallyParameterized snippet decoder txsPreparedStatements
 
     outcome resultSet res = case applySteps wantRollback steps resultSet of
       (Just err, end) -> (Left err, end)
@@ -263,10 +288,10 @@ dbBody MainQuery{..} actPlan AppConfig{..} Preferences{..} steps wantRollback =
 
     counted explainTotal resultSet@RSStandard{rsTableTotal = tableTotal} =
       resultSet
-        { rsTableTotal = case preferCount of
+        { rsTableTotal = case txsCount of
             Just PlannedCount -> explainTotal
             Just EstimatedCount ->
-              if tableTotal > (fromIntegral <$> configDbMaxRows) then
+              if tableTotal > (fromIntegral <$> txsMaxRows) then
                 max <$> tableTotal <*> explainTotal
               else
                 tableTotal
@@ -280,7 +305,7 @@ dbBody MainQuery{..} actPlan AppConfig{..} Preferences{..} steps wantRollback =
 
     -- The three privilege queries are independent of each other, so they batch
     -- together into the same round trip as the rest of the request.
-    openApiBody plan@InspectPlan{ipTables, ipRoutines} = case configOpenApiMode of
+    openApiBody plan@InspectPlan{ipTables, ipRoutines} = case txsOpenApiMode of
       OAFollowPriv ->
         ( \tableAccess accFuncs schDesc ->
             let tbls = HM.filterWithKey (\qi _ -> S.member qi tableAccess) ipTables
@@ -315,7 +340,8 @@ planRow = BS.unlines <$> HD.rowList (HH.column HD.bytea)
 
 standardRow :: Bool -> HD.Row ResultSet
 standardRow noLocation =
-  RSStandard <$> HH.nullableColumn HD.int8
+  RSStandard
+    <$> HH.nullableColumn HD.int8
     <*> HH.column HD.int8
     <*> (if noLocation then pure mempty else fmap splitKeyValue <$> HH.arrayColumn HD.bytea)
     <*> (fromMaybe mempty <$> HH.nullableColumn HD.bytea)

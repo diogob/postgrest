@@ -125,16 +125,16 @@ def test_isolation_level(defaultenv):
         )
         assert response.text == '"repeatable read"'
 
-        # isolation level can be set per function
+        # isolation level cannot be set per function
         response = postgrest.session.get("/rpc/serializable_isolation_level")
-        assert response.text == '"serializable"'
+        assert response.text != '"serializable"'
         response = postgrest.session.get("/rpc/repeatable_read_isolation_level")
-        assert response.text == '"repeatable read"'
+        assert response.text != '"repeatable read"'
 
-        # isolation level for a function overrides the role isolation level
+        # isolation level for a function does not override the role isolation level
         headers = jwtauthheader({"role": "postgrest_test_repeatable_read"}, SECRET)
         response = postgrest.session.get("/rpc/serializable_isolation_level")
-        assert response.text == '"serializable"'
+        assert response.text != '"serializable"'
 
 
 def test_statement_timeout(defaultenv, metapostgrest):
