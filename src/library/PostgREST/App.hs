@@ -70,10 +70,12 @@ import PostgREST.Plan (ActionPlan)
 import PostgREST.Query (MainQuery)
 import PostgREST.Response (PgrstResponse)
 import PostgREST.Response.Performance (Metric (..), NoTimer (..), Timer (..), newServerTimer, serverTimingHeader, timed)
-import PostgREST.SchemaCache (SchemaCache (..))
+import PostgREST.SchemaCache (SchemaCache (..), querySchemaCache)
 import PostgREST.Unix (createAndBindDomainSocket)
 import PostgREST.Version (docsVersion, prettyVersion)
 
+import Hasql.Session qualified as SQL
+import Hasql.Transaction.Sessions qualified as SQL
 import PostgREST.Admin qualified as Admin
 import PostgREST.ApiRequest qualified as ApiRequest
 import PostgREST.AppState qualified as AppState
@@ -220,29 +222,26 @@ postgrestResponse
   -> AuthResult
   -> Wai.Request
   -> m Wai.Response
-postgrestResponse appState conf@AppConfig{..} maybeSchemaCache RequestCtx{ctxTimer} authResult@AuthResult{..} req = do
+postgrestResponse appState conf@AppConfig{..} _maybeSchemaCache RequestCtx{ctxTimer} authResult@AuthResult{..} req = do
   let observer = AppState.getObserver appState
-
-  sCache <-
-    case maybeSchemaCache of
-      Just sCache ->
-        return sCache
-      Nothing -> do
-        liftIO $ observer SchemaCacheEmptyObs
-        throwError Error.NoSchemaCacheError
 
   body <- liftIO $ Wai.strictRequestBody req
   pgVer <- liftIO $ AppState.getPgVersion appState
 
-  (apiReq@ApiRequest{..}, requestValues@RequestValues{..}) <- timed ctxTimer Parse $ liftEither . mapLeft Error.ApiRequestErr $ ApiRequest.userApiRequest conf req body pgVer
+  (apiReq, requestValues) <- timed ctxTimer Parse $ liftEither . mapLeft Error.ApiRequestErr $ ApiRequest.userApiRequest conf req body pgVer
 
-  -- plan execution
-  (plan, mainQ, tx) <- planSession pgVer requestValues apiReq sCache
-
-  -- asemble and log warnings
+  -- plan & execution
   let
+    metadataInSession = getSchemaCache pgVer conf
+    planInSession = planSession' pgVer requestValues apiReq =<< metadataInSession
+    txInSession = txForPlan planInSession
+  (plan, query, resultOrError) <- execute txInSession
+
+  -- assemble and log warnings
+  let
+    RequestValues{vMethod, vPath} = requestValues
     maybeLegacyWarning = Plan.legacyWarning conf plan
-    maybeDisallowedCountWarning = Plan.disallowedCountWarning conf iPreferences
+    maybeDisallowedCountWarning = Plan.disallowedCountWarning conf (iPreferences apiReq)
     warningObservations =
       catMaybes
         [ LegacyTargetNameWarningObs vMethod (vPath <> Wai.rawQueryString req) <$> maybeLegacyWarning, -- TODO maybe store rawQueryString in RequestValues for consistency
@@ -251,29 +250,44 @@ postgrestResponse appState conf@AppConfig{..} maybeSchemaCache RequestCtx{ctxTim
     addWarningAndVaryHeaders = Response.addWarningAndVaryHeaders prettyVersion (catMaybes [maybeLegacyWarning, maybeDisallowedCountWarning])
   traverse_ (liftIO . observer) warningObservations
 
-  -- assemble and send response
-  resp <- addWarningAndVaryHeaders <$> (respond apiReq requestValues mainQ =<< execute tx)
+  -- send response
+  resp <- addWarningAndVaryHeaders <$> respond apiReq requestValues query resultOrError
   pure $ toWaiResponse resp
   where
-    planSession :: (MonadError Error m, MonadIO m) => PgVersion -> RequestValues -> ApiRequest -> SchemaCache -> m (ActionPlan, MainQuery, MainTx)
-    planSession pgVer requestValues apiReq sCache = do
-      plan <- timed ctxTimer Plan $ liftEither $ Plan.actionPlan (iAction apiReq) conf apiReq sCache
-      let
-        mainQ = Query.mainQuery pgVer plan conf apiReq requestValues authResult configDbPreRequest
-        txSettings = MainTx.txSettings conf authResult (iPreferences apiReq)
-        tx = MainTx.mainTx mainQ txSettings plan
-      pure (plan, mainQ, tx)
+    getSchemaCache :: PgVersion -> AppConfig -> SQL.Session SchemaCache
+    getSchemaCache pgVer conf' = fst <$> SQL.transactionNoRetry SQL.ReadCommitted SQL.Read (querySchemaCache pgVer conf')
 
-    execute :: (MonadError Error m, MonadIO m) => MainTx -> m (Either Error DbResult)
-    execute tx = timed ctxTimer Transaction $
-      case tx of
-        MainTx.NoDbTx r -> pure (Right r)
-        MainTx.DbTx dbSession -> do
-          let
-            executeSession = liftIO $ AppState.usePool appState dbSession
-            isAuthenticated = Just authRole /= configDbAnonRole
-            toError = Error.PgErr . Error.PgError isAuthenticated
-          join . mapLeft toError <$> executeSession
+    planSession' :: PgVersion -> RequestValues -> ApiRequest -> SchemaCache -> SQL.Session (Either Error (ActionPlan, MainQuery))
+    planSession' pgVer requestValues apiReq sCache = pure $ do
+      plan <- Plan.actionPlan (iAction apiReq) conf apiReq sCache
+      pure (plan, Query.mainQuery pgVer plan conf apiReq requestValues authResult configDbPreRequest)
+
+    txForPlan :: SQL.Session (Either Error (ActionPlan, MainQuery)) -> SQL.Session (Either Error (ActionPlan, MainQuery, MainTx))
+    txForPlan sess = fmap mainTxForPlan <$> sess
+      where
+        mainTxForPlan (plan, mainQ) = (plan, mainQ, MainTx.mainTx mainQ settings plan)
+        settings = MainTx.txSettings conf authResult preferences
+        preferences = ApiRequest.userPreferences conf req
+
+    execute :: (MonadError Error m, MonadIO m) => SQL.Session (Either Error (ActionPlan, MainQuery, MainTx)) -> m (ActionPlan, MainQuery, Either Error DbResult)
+    execute sess = timed ctxTimer Transaction $ do
+      let
+        session = do
+          planned <- sess
+          case planned of
+            Left err -> pure $ Left err
+            Right (plan, mainQ, tx) -> do
+              txResult <- case tx of
+                MainTx.NoDbTx r -> pure $ Right r
+                MainTx.DbTx dbSession -> dbSession
+              pure $ Right (plan, mainQ, txResult)
+        isAuthenticated = Just authRole /= configDbAnonRole
+        toError = Error.PgErr . Error.PgError isAuthenticated
+      poolResult <- liftIO $ AppState.usePool appState session
+      case poolResult of
+        Left usageError -> throwError $ toError usageError
+        Right (Left err) -> throwError err
+        Right (Right done) -> pure done
 
     respond :: (MonadError Error m, MonadIO m) => ApiRequest -> RequestValues -> MainQuery -> Either Error DbResult -> m PgrstResponse
     respond apiReq requestValues mainQ txResult = do

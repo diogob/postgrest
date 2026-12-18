@@ -9,6 +9,7 @@ module PostgREST.ApiRequest
   , RequestValues (..)
   , userApiRequest
   , userBearerAuth
+  , userPreferences
   )
 where
 
